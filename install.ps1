@@ -1,30 +1,39 @@
 # DerpyMeow's Folder Utilities - Installer Script (install.ps1)
-# Checks for Python 3.10.11+, installs/updates if needed, then downloads and launches the latest .bat release.
+# Checks for Python 3.10.11+, installs/updates if needed, then downloads, unblocks, and launches the latest .ps1 release.
 
 $ErrorActionPreference = 'Stop'
 
-# 1. Check if Python 3.10.11 or higher is installed
-$minVersion = [version]'3.10.11'
-$pyOk = $false
+$minVersion  = [version]'3.10.11'
+$installRoot = 'C:\Program Files\DerpyMeow\DerpyMeow-Folder-Utilities'
+$repoApi     = 'https://api.github.com/repos/DerpyMeow/DerpyMeow-Folder-Utilities/releases/latest'
+$headers     = @{ 'User-Agent' = 'DerpyMeow-Folder-Utilities' }
+$assetName   = 'DerpyMeow-Folder-Utilities.ps1'
 
-foreach ($cmd in @('py', 'python', 'python3')) {
-    $exe = Get-Command $cmd -ErrorAction SilentlyContinue
-    if ($exe) {
+function Find-Python {
+    foreach ($cmd in @('py', 'python', 'python3')) {
+        $exe = Get-Command $cmd -ErrorAction SilentlyContinue
+        if (-not $exe) { continue }
         try {
-            $verRaw = & $exe.Source -c 'import sys; print(".".join(map(str, sys.version_info[:3])))' 2>$null
+            if ($cmd -eq 'py') {
+                $verRaw = & $exe.Source -3 -c 'import sys; print(".".join(map(str, sys.version_info[:3])))' 2>$null
+            } else {
+                $verRaw = & $exe.Source -c 'import sys; print(".".join(map(str, sys.version_info[:3])))' 2>$null
+            }
             if ($verRaw -and ([version]$verRaw.Trim() -ge $minVersion)) {
-                Write-Host "Found Python $($verRaw.Trim()) via '$cmd'." -ForegroundColor Green
-                $pyOk = $true
-                break
+                return @{ Cmd = $cmd; Exe = $exe.Source; Version = $verRaw.Trim() }
             }
         } catch {
-            # Ignore invalid stubs (like the Microsoft Store redirect) and keep checking
+            # Ignore invalid stubs (like the Microsoft Store redirect)
         }
     }
+    return $null
 }
 
+# 1. Check Python 3.10.11+
+$py = Find-Python
+
 # 2. Install or update Python if missing or older than 3.10.11
-if (-not $pyOk) {
+if (-not $py) {
     Write-Host "Python $minVersion or higher not found. Installing/updating Python 3.12..." -ForegroundColor Yellow
 
     if (Get-Command winget -ErrorAction SilentlyContinue) {
@@ -37,14 +46,22 @@ if (-not $pyOk) {
         Start-Process -FilePath $installerPath -ArgumentList '/passive', 'InstallAllUsers=1', 'PrependPath=1', 'Include_test=0' -Wait
         Remove-Item $installerPath -Force -ErrorAction SilentlyContinue
     }
-    Write-Host "Python installation finished." -ForegroundColor Green
+
+    # Refresh PATH in the current session so the newly installed Python is visible
+    $machinePath = [Environment]::GetEnvironmentVariable('Path', 'Machine')
+    $userPath    = [Environment]::GetEnvironmentVariable('Path', 'User')
+    $env:Path = "$machinePath;$userPath"
+    $py = Find-Python
+    if ($py) {
+        Write-Host "Python $($py.Version) ready via '$($py.Cmd)'." -ForegroundColor Green
+    } else {
+        Write-Host "Python installed; open a new terminal if it isn't picked up yet." -ForegroundColor Yellow
+    }
+} else {
+    Write-Host "Found Python $($py.Version) via '$($py.Cmd)'." -ForegroundColor Green
 }
 
-# 3. Download DerpyMeow.s.Folder.Utilities.bat from the latest GitHub release
-$repoApi = 'https://api.github.com/repos/DerpyMeow/DerpyMeow-Folder-Utilities/releases/latest'
-$headers = @{ 'User-Agent' = 'DerpyMeow-Folder-Utilities' }
-$assetName = 'DerpyMeow.s.Folder.Utilities.bat'
-
+# 3. Download DerpyMeow-Folder-Utilities.ps1 from the latest GitHub release
 Write-Host "Fetching latest release info from GitHub..."
 $release = Invoke-RestMethod -Uri $repoApi -Headers $headers
 $asset = $release.assets | Where-Object { $_.name -eq $assetName } | Select-Object -First 1
@@ -58,7 +75,17 @@ $outFile = Join-Path $downloadsDir $assetName
 
 Write-Host "Downloading $assetName to $outFile..."
 Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $outFile -Headers $headers
+Unblock-File -Path $outFile -ErrorAction SilentlyContinue
 
-# 4. Launch the downloaded .bat file
+# Mirror into the install folder if it already exists (or when elevated)
+try {
+    New-Item -ItemType Directory -Path $installRoot -Force | Out-Null
+    Copy-Item -LiteralPath $outFile -Destination (Join-Path $installRoot $assetName) -Force
+    Unblock-File -Path (Join-Path $installRoot $assetName) -ErrorAction SilentlyContinue
+} catch {
+    # Non-fatal if Program Files isn't writable yet; the elevated launcher will copy/update it
+}
+
+# 4. Launch the downloaded .ps1 file
 Write-Host "Launching $assetName..." -ForegroundColor Cyan
-Start-Process -FilePath $outFile
+Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $outFile) -WorkingDirectory $downloadsDir
