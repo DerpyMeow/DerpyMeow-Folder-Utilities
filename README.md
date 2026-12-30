@@ -12,17 +12,21 @@ Built For Windows 10/11.
 
 Python 3.10.11 Or Higher Needed 
 
-## Quick Install
----
+## Temp install Fix
+Go here and follow the download instructions:
+https://github.com/DerpyMeow/DerpyMeow-Folder-Utilities/releases/tag/v4-fix
 
-Windows PowerShell:
+
+### Broken Installers Below
+
+#### Windows PowerShell:
 - Press The Windows Key, Type "PowerShell", And Press "Run As Administrator".
 - This also checks if Python is installed and up to date
 - Paste The Following Into PowerShell:
    - `irm https://raw.githubusercontent.com/DerpyMeow/DerpyMeow-Folder-Utilities/refs/heads/main/install.ps1 | iex`
 
 
-# Self Install
+#### Self Install
 ---
 - Go to https://github.com/DerpyMeow/DerpyMeow-Folder-Utilities/releases/latest (or click latest release on the left)
 - Download And Run `install.ps1`
