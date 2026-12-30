@@ -12,6 +12,8 @@ from tkinter import filedialog
 # Code Body
 VARIABLES_DIR_NAME = "Variables"
 BAT_NAME = "DerpyMeow's Folder Utilities.bat"
+SHORTCUT_NAME = "DerpyMeow's Folder Utilities.lnk"
+ICON_NAME = "icon.ico"
 
 
 def get_script_dir() -> Path:
@@ -43,6 +45,53 @@ def get_current_user_downloads() -> Path | None:
         if candidate.is_dir():
             return candidate.resolve()
     return None
+
+
+def get_desktop_dir() -> Path:
+    """Locate the user's Desktop folder."""
+    userprofile = os.environ.get("USERPROFILE")
+    if userprofile:
+        candidate = Path(userprofile) / "Desktop"
+        if candidate.is_dir():
+            return candidate.resolve()
+    return (Path.home() / "Desktop").resolve()
+
+
+def create_shortcut(
+    shortcut_path: Path,
+    target_path: Path,
+    working_dir: Path,
+    icon_path: Path | None = None,
+) -> bool:
+    """Create a Windows .lnk shortcut to target_path with an optional .ico."""
+    shortcut_path.parent.mkdir(parents=True, exist_ok=True)
+    escaped_lnk = str(shortcut_path).replace("'", "''")
+    escaped_target = str(target_path).replace("'", "''")
+    escaped_work = str(working_dir).replace("'", "''")
+
+    icon_line = ""
+    if icon_path is not None and icon_path.is_file():
+        escaped_icon = str(icon_path).replace("'", "''")
+        icon_line = f"$sc.IconLocation = '{escaped_icon},0'; "
+
+    ps_cmd = (
+        f"$ws = New-Object -ComObject WScript.Shell; "
+        f"$sc = $ws.CreateShortcut('{escaped_lnk}'); "
+        f"$sc.TargetPath = '{escaped_target}'; "
+        f"$sc.WorkingDirectory = '{escaped_work}'; "
+        f"{icon_line}"
+        f"$sc.Save()"
+    )
+    try:
+        proc = subprocess.run(
+            ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_cmd],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        return proc.returncode == 0 and shortcut_path.is_file()
+    except (OSError, subprocess.TimeoutExpired):
+        return False
 
 
 def write_variable(variables_dir: Path, name: str, value: str) -> Path:
@@ -124,9 +173,33 @@ def main() -> None:
     write_variable(variables_dir, "IsSetup", "true")
     print(f"Saved IsSetup -> true\n")
 
+    # Create Desktop & local folder shortcuts pointing to the .bat with parent-folder icon.ico
+    bat_path = base_dir / BAT_NAME
+    parent_icon_path = base_dir.parent / ICON_NAME
+    shortcut_targets = [
+        ("Desktop", get_desktop_dir() / SHORTCUT_NAME),
+        ("Local folder", base_dir / SHORTCUT_NAME),
+    ]
+
+    if bat_path.is_file():
+        if not parent_icon_path.is_file():
+            print(f"Warning: {parent_icon_path} not found, using default icon.\n")
+
+        for label, shortcut_path in shortcut_targets:
+            if create_shortcut(
+                shortcut_path=shortcut_path,
+                target_path=bat_path,
+                working_dir=base_dir,
+                icon_path=parent_icon_path,
+            ):
+                print(f"Created {label} shortcut: {shortcut_path}\n")
+            else:
+                print(f"Warning: could not create {label} shortcut at {shortcut_path}\n")
+    else:
+        print(f"Warning: '{bat_path}' not found; skipped shortcuts.\n")
+
     print(f"Setup complete! Variables saved in:\n  {variables_dir}")
 
-    bat_path = base_dir / BAT_NAME
     if bat_path.is_file():
         print(f"Relaunching '{BAT_NAME}'...")
         subprocess.Popen(
