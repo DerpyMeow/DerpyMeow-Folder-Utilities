@@ -10,22 +10,55 @@ $headers     = @{ 'User-Agent' = 'DerpyMeow-Folder-Utilities' }
 $assetName   = 'DerpyMeow-Folder-Utilities.ps1'
 
 function Find-Python {
+    param([version]$MinVersion = $minVersion)
+
+    $candidates = @()
+
     foreach ($cmd in @('py', 'python', 'python3')) {
         $exe = Get-Command $cmd -ErrorAction SilentlyContinue
-        if (-not $exe) { continue }
-        try {
-            if ($cmd -eq 'py') {
-                $verRaw = & $exe.Source -3 -c 'import sys; print(".".join(map(str, sys.version_info[:3])))' 2>$null
-            } else {
-                $verRaw = & $exe.Source -c 'import sys; print(".".join(map(str, sys.version_info[:3])))' 2>$null
-            }
-            if ($verRaw -and ([version]$verRaw.Trim() -ge $minVersion)) {
-                return @{ Cmd = $cmd; Exe = $exe.Source; Version = $verRaw.Trim() }
-            }
-        } catch {
-            # Ignore invalid stubs (like the Microsoft Store redirect)
+        if ($exe -and $exe.Source -and ($exe.Source -notlike '*\Microsoft\WindowsApps\*')) {
+            $candidates += @{ Cmd = $cmd; Exe = $exe.Source; IsLauncher = ($cmd -eq 'py') }
         }
     }
+
+    $launcher = Join-Path $env:SystemRoot 'py.exe'
+    if (Test-Path -LiteralPath $launcher) {
+        $candidates += @{ Cmd = 'py'; Exe = $launcher; IsLauncher = $true }
+    }
+
+    $searchRoots = @(
+        (Join-Path $env:ProgramFiles 'Python*'),
+        "${env:ProgramFiles(x86)}\Python*",
+        (Join-Path $env:LOCALAPPDATA 'Programs\Python\Python*')
+    ) | Where-Object { $_ }
+
+    foreach ($pattern in $searchRoots) {
+        foreach ($dir in (Get-ChildItem -Path $pattern -Directory -ErrorAction SilentlyContinue | Sort-Object Name -Descending)) {
+            $pyExe = Join-Path $dir.FullName 'python.exe'
+            if (Test-Path -LiteralPath $pyExe) {
+                $candidates += @{ Cmd = 'python'; Exe = $pyExe; IsLauncher = $false }
+            }
+        }
+    }
+
+    foreach ($cand in $candidates) {
+        try {
+            if ($cand.IsLauncher) {
+                $verRaw = & $cand.Exe -3 -c 'import sys; print(".".join(map(str, sys.version_info[:3])))' 2>$null
+                if ($verRaw -and ([version]$verRaw.Trim() -ge $MinVersion)) {
+                    return @{ Cmd = $cand.Cmd; Exe = $cand.Exe; PrefixArgs = @('-3'); Version = $verRaw.Trim() }
+                }
+            } else {
+                $verRaw = & $cand.Exe -c 'import sys; print(".".join(map(str, sys.version_info[:3])))' 2>$null
+                if ($verRaw -and ([version]$verRaw.Trim() -ge $MinVersion)) {
+                    return @{ Cmd = $cand.Cmd; Exe = $cand.Exe; PrefixArgs = @(); Version = $verRaw.Trim() }
+                }
+            }
+        } catch {
+            # Ignore invalid stubs or broken installs
+        }
+    }
+
     return $null
 }
 
