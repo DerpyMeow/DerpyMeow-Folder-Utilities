@@ -25,4 +25,4 @@ Windows PowerShell:
 # Self Install
 ---
 - Go to https://github.com/DerpyMeow/DerpyMeow-Folder-Utilities/releases/latest (or click latest release on the left)
-- Download And Run `DerpyMeow.s.Folder.Utilities.bat`
+- Download And Run `install.ps1`
