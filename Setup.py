@@ -2,6 +2,7 @@
 # ----
 # import
 import os
+import subprocess
 import sys
 from pathlib import Path
 import tkinter as tk
@@ -10,6 +11,7 @@ from tkinter import filedialog
 # ----
 # Code Body
 VARIABLES_DIR_NAME = "Variables"
+BAT_NAME = "DerpyMeow's Folder Utilities.bat"
 
 
 def get_script_dir() -> Path:
@@ -52,7 +54,8 @@ def write_variable(variables_dir: Path, name: str, value: str) -> Path:
 
 
 def main() -> None:
-    variables_dir = get_script_dir() / VARIABLES_DIR_NAME
+    base_dir = get_script_dir()
+    variables_dir = base_dir / VARIABLES_DIR_NAME
     variables_dir.mkdir(parents=True, exist_ok=True)
 
     print("=== DerpyMeow Folder Utilities - Setup ===\n")
@@ -117,7 +120,19 @@ def main() -> None:
     write_variable(variables_dir, "MinimumDays", str(min_days))
     print(f"Saved MinimumDays -> {min_days}\n")
 
+    # Mark setup complete
+    write_variable(variables_dir, "IsSetup", "true")
+    print(f"Saved IsSetup -> true\n")
+
     print(f"Setup complete! Variables saved in:\n  {variables_dir}")
+
+    bat_path = base_dir / BAT_NAME
+    if bat_path.is_file():
+        print(f"Relaunching '{BAT_NAME}'...")
+        subprocess.Popen(
+            ["cmd.exe", "/c", "start", "", str(bat_path)],
+            cwd=str(base_dir),
+        )
 
 
 if __name__ == "__main__":
