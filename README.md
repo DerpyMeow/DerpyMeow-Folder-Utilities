@@ -13,7 +13,7 @@ Built For Windows 10/11.
 Python 3.10.11 Or Higher Needed 
 
 ## Install
-Latest version: https://github.com/DerpyMeow/DerpyMeow-Folder-Utilities/releases/tag/v5
+Latest version: https://github.com/DerpyMeow/DerpyMeow-Folder-Utilities/releases/latest
 
 #### Windows PowerShell:
 - Press The Windows Key, Type "PowerShell", And Press "Run As Administrator".

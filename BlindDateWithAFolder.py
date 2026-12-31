@@ -4,9 +4,9 @@ Tinder-style CLI triage for every file and folder inside a chosen directory (Win
 
 Controls:
   Up Arrow    -> Open file/folder in default Windows app / Explorer
-  Left Arrow  -> Send to Recycle Bin (never permanent delete)
+  Left Arrow  -> Send to Recycle Bin (Windows asks first if an item can't be recycled)
   Right Arrow -> Keep in folder
-  Down Arrow  -> Open Windows Explorer "Move items" dialog for that item
+  Down Arrow  -> Pick a folder and move that item into it
   U           -> Undo last action (restores from Recycle Bin / moves back if possible)
   Q / Esc     -> Quit early
 """
@@ -16,9 +16,9 @@ from __future__ import annotations
 import ctypes
 import os
 import shutil
-import subprocess
+import struct
 import sys
-import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from ctypes import wintypes
 from datetime import datetime
@@ -55,13 +55,16 @@ GRAY = "\033[90m"
 
 
 # ---------------------------------------------------------------------------
-# Windows Shell API: Open, Recycle Bin (IFileOperation / SHFileOperationW), Move
+# Open, Recycle Bin (SHFileOperationW), Restore, Move
 # ---------------------------------------------------------------------------
 FO_DELETE = 0x0003
 FOF_ALLOWUNDO = 0x0040
 FOF_NOCONFIRMATION = 0x0010
 FOF_NOERRORUI = 0x0400
 FOF_SILENT = 0x0004
+FOF_WANTNUKEWARNING = 0x4000  # Ask before permanently deleting what can't be recycled
+
+NOT_IN_BIN = "Item not found in Recycle Bin"
 
 
 class SHFILEOPSTRUCTW(ctypes.Structure):
@@ -85,6 +88,19 @@ class UndoRecord:
     current_path: Path | None = None
 
 
+@contextmanager
+def topmost_window():
+    """Hidden topmost window that keeps dialogs in front of the console."""
+    root = tk.Tk()
+    try:
+        root.withdraw()
+        root.attributes("-topmost", True)
+        root.update_idletasks()
+        yield root
+    finally:
+        root.destroy()
+
+
 def open_item_windows(path: Path) -> tuple[bool, str]:
     """Open a file or folder with Windows' default handler without advancing the deck."""
     try:
@@ -96,110 +112,122 @@ def open_item_windows(path: Path) -> tuple[bool, str]:
 
 def send_to_recycle_bin(path: Path) -> tuple[bool, str]:
     """
-    Send a file or folder to the Windows Recycle Bin (never permanent delete).
-    Uses FOF_NO_UI / minimal flags so Shell doesn't stall indexing progress dialogs.
+    Send a file or folder to the Windows Recycle Bin.
+    If Windows can't recycle it (too big, network drive...), Windows asks before
+    deleting it permanently.
     """
-    resolved = path.resolve()
-    src = str(resolved) + "\0\0"
-    op = SHFILEOPSTRUCTW(
-        hwnd=None,
-        wFunc=FO_DELETE,
-        pFrom=src,
-        pTo=None,
-        fFlags=FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT,
-        fAnyOperationsAborted=False,
-        hNameMappings=None,
-        lpszProgressTitle=None,
-    )
-    res = ctypes.windll.shell32.SHFileOperationW(ctypes.byref(op))
+    # absolute(), not resolve(): resolve() would recycle a link's target instead of the link
+    src = str(path.absolute()) + "\0\0"
+    with topmost_window() as root:
+        op = SHFILEOPSTRUCTW(
+            hwnd=int(root.wm_frame(), 16),
+            wFunc=FO_DELETE,
+            pFrom=src,
+            pTo=None,
+            fFlags=FOF_ALLOWUNDO
+            | FOF_NOCONFIRMATION
+            | FOF_NOERRORUI
+            | FOF_SILENT
+            | FOF_WANTNUKEWARNING,
+            fAnyOperationsAborted=False,
+            hNameMappings=None,
+            lpszProgressTitle=None,
+        )
+        res = ctypes.windll.shell32.SHFileOperationW(ctypes.byref(op))
+    if op.fAnyOperationsAborted:
+        return False, "Cancelled"
     if res != 0:
         return False, f"Shell error code {res}"
-    if op.fAnyOperationsAborted:
-        return False, "Operation aborted"
+    if os.path.lexists(path):
+        return False, "Item is still there"
     return True, "Sent to Recycle Bin"
+
+
+def read_recycle_info(info_file: Path) -> tuple[int, str] | None:
+    """Return (deletion time, original path) from a Recycle Bin $I file."""
+    try:
+        data = info_file.read_bytes()
+        version, _size, deleted = struct.unpack_from("<qqq", data)
+        # Version 2 (Windows 10+) stores the path length first; version 1 doesn't
+        raw = data[28:] if version == 2 else data[24:]
+        return deleted, raw.decode("utf-16-le").split("\0", 1)[0]
+    except (OSError, struct.error, UnicodeDecodeError):
+        return None
 
 
 def restore_from_recycle_bin(original_path: Path) -> tuple[bool, str]:
     """
-    Find the most recently recycled item matching `original_path` via Shell COM
-    Recycle Bin namespace and invoke its 'Restore' verb.
+    Restore the most recently recycled item that came from `original_path`.
+    Reads the Recycle Bin's own records, so it doesn't depend on the Windows
+    language or on whether Explorer hides file extensions.
     """
-    target = str(original_path.resolve())
-    escaped = target.replace("'", "''")
-    ps_script = (
-        f"$orig = '{escaped}'; "
-        "$shell = New-Object -ComObject Shell.Application; "
-        "$bin = $shell.NameSpace(10); "  # ssfBITBUCKET = 10
-        "if ($null -eq $bin) { exit 2 }; "
-        "$matches = @(); "
-        "foreach ($item in $bin.Items()) { "
-        "  $origPath = $bin.GetDetailsOf($item, 1); "  # Original Location
-        "  $name = $item.Name; "
-        "  $full = Join-Path $origPath $name; "
-        "  if ($full -ieq $orig) { $matches += $item } "
-        "}; "
-        "if ($matches.Count -eq 0) { exit 3 }; "
-        "$targetItem = $matches[$matches.Count - 1]; "
-        "$restoreVerb = $targetItem.Verbs() | Where-Object { $_.Name -replace '&','' -match 'Restore' } | Select-Object -First 1; "
-        "if ($null -eq $restoreVerb) { exit 4 }; "
-        "$restoreVerb.DoIt(); "
-        "Start-Sleep -Milliseconds 250; "
-        "if (Test-Path -LiteralPath $orig) { exit 0 } else { exit 5 }"
-    )
-    try:
-        proc = subprocess.run(
-            ["powershell", "-NoProfile", "-STA", "-Command", ps_script],
-            capture_output=True,
-            text=True,
-            timeout=20,
-        )
-        if proc.returncode == 0:
-            return True, "Restored from Recycle Bin"
-        if proc.returncode == 3:
-            return False, "Item not found in Recycle Bin"
-        if proc.returncode == 4:
-            return False, "Restore verb unavailable"
-        return False, proc.stderr.strip() or f"Restore exited with {proc.returncode}"
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        return False, str(exc)
+    original = original_path.absolute()
+    if os.path.lexists(original):
+        return False, "Something else now has that name"
 
+    volume = original.parent
+    while not os.path.ismount(volume) and volume != volume.parent:
+        volume = volume.parent
 
-def open_explorer_move_dialog(path: Path) -> tuple[bool, Path | None, str]:
-    """
-    Open Windows Explorer's folder picker for `path` and move it via Shell COM.
-    Returns (ok, new_path_if_known, message).
-    """
-    target = str(path.resolve())
-    escaped = target.replace("'", "''")
-    ps_script = (
-        f"$p = '{escaped}'; "
-        "$parent = Split-Path -Parent $p; "
-        "$name = Split-Path -Leaf $p; "
-        "$shell = New-Object -ComObject Shell.Application; "
-        "$folder = $shell.NameSpace($parent); "
-        "$item = $folder.ParseName($name); "
-        "if ($null -eq $item) { exit 2 }; "
-        "$dest = $shell.BrowseForFolder(0, 'Move item to...', 0); "
-        "if ($null -eq $dest) { exit 3 }; "
-        "$destPath = $dest.Self.Path; "
-        "$folder.MoveHere($item); "
-        "Write-Output $destPath"
-    )
+    wanted = os.path.normcase(str(original))
+    newest: tuple[int, Path, Path] | None = None
     try:
-        proc = subprocess.run(
-            ["powershell", "-NoProfile", "-STA", "-Command", ps_script],
-            capture_output=True,
-            text=True,
-        )
-        if proc.returncode == 0:
-            dest_dir = proc.stdout.strip().splitlines()[-1] if proc.stdout.strip() else ""
-            new_path = Path(dest_dir) / path.name if dest_dir else None
-            return True, new_path, "Moved via Explorer"
-        if proc.returncode == 3:
-            return False, None, "Move cancelled"
-        return False, None, proc.stderr.strip() or f"Move exited with {proc.returncode}"
+        user_bins = list((volume / "$Recycle.Bin").iterdir())
+    except OSError:
+        user_bins = []
+    for user_bin in user_bins:
+        try:
+            info_files = list(user_bin.glob("$I*"))
+        except OSError:
+            continue  # Another user's Recycle Bin
+        for info_file in info_files:
+            info = read_recycle_info(info_file)
+            if info is None or os.path.normcase(info[1]) != wanted:
+                continue
+            content = info_file.with_name("$R" + info_file.name[2:])
+            if os.path.lexists(content) and (newest is None or info[0] > newest[0]):
+                newest = (info[0], content, info_file)
+
+    if newest is None:
+        return False, NOT_IN_BIN
+    try:
+        os.rename(newest[1], original)
     except OSError as exc:
-        return False, None, str(exc)
+        return False, str(exc)
+    try:
+        newest[2].unlink()
+    except OSError:
+        pass  # Item is back; a leftover record is harmless
+    return True, "Restored from Recycle Bin"
+
+
+def move_item(path: Path, dest_dir: Path) -> tuple[bool, Path | None, str]:
+    """Move `path` into `dest_dir` without ever overwriting or merging."""
+    source = path.absolute()
+    target = dest_dir.absolute() / path.name
+    if dest_dir.resolve() == source.parent.resolve():
+        return False, None, "Already in that folder"
+    if os.path.lexists(target):
+        return False, None, f"'{path.name}' already exists in that folder"
+    try:
+        shutil.move(str(source), str(target))
+    except (OSError, shutil.Error) as exc:
+        return False, None, f"Move failed ({exc})"
+    return True, target, f"Moved to {dest_dir}"
+
+
+def pick_folder_and_move(path: Path) -> tuple[bool, Path | None, str]:
+    """
+    Ask for a destination folder and move `path` into it.
+    Returns (ok, new_path, message).
+    """
+    with topmost_window() as root:
+        selected = filedialog.askdirectory(
+            parent=root, title=f"Move '{path.name}' to...", mustexist=True
+        )
+    if not selected:
+        return False, None, "Move cancelled"
+    return move_item(path, Path(selected))
 
 
 # ---------------------------------------------------------------------------
@@ -234,11 +262,8 @@ def read_swipe_key() -> str:
 # Folder picker & formatting helpers
 # ---------------------------------------------------------------------------
 def pick_folder_windows() -> Path | None:
-    root = tk.Tk()
-    root.withdraw()
-    root.attributes("-topmost", True)
-    selected = filedialog.askdirectory(title="A Blind Date With a Folder — Pick a folder")
-    root.destroy()
+    with topmost_window():
+        selected = filedialog.askdirectory(title="A Blind Date With a Folder — Pick a folder")
     return Path(selected) if selected else None
 
 
@@ -361,7 +386,7 @@ def main() -> None:
     while idx < total:
         entry = entries[idx]
 
-        if not entry.exists():
+        if not os.path.lexists(entry):
             banner = f"{DIM}Skipped '{entry.name}' (no longer at original path).{RESET}"
             idx += 1
             continue
@@ -392,23 +417,23 @@ def main() -> None:
                     idx = last.index
                     banner = f"{WHITE}↶ {msg}:{RESET} {last.original_path.name}"
                 else:
-                    history.append(last)
+                    if msg != NOT_IN_BIN:  # Can't ever work, so don't block older undos
+                        history.append(last)
                     banner = f"{RED}Undo failed ({msg}):{RESET} {last.original_path.name}"
             elif last.action == "moved":
                 src = last.current_path
-                if src and src.exists():
-                    try:
-                        shutil.move(str(src), str(last.original_path))
+                if src is None or not os.path.lexists(src):
+                    banner = f"{AMBER}Can't undo move — '{last.original_path.name}' isn't where it was moved.{RESET}"
+                else:
+                    ok, _, msg = move_item(src, last.original_path.parent)
+                    if ok:
                         stats["moved"] = max(0, stats["moved"] - 1)
                         stats["undone"] += 1
                         idx = last.index
                         banner = f"{WHITE}↶ Moved back:{RESET} {last.original_path.name}"
-                    except (OSError, shutil.Error) as exc:
+                    else:
                         history.append(last)
-                        banner = f"{RED}Undo move failed ({exc}){RESET}"
-                else:
-                    history.append(last)
-                    banner = f"{AMBER}Can't undo move — destination path wasn't tracked/found.{RESET}"
+                        banner = f"{RED}Undo failed — {msg}{RESET}"
             continue
 
         if action == "up":
@@ -439,7 +464,7 @@ def main() -> None:
             continue
 
         if action == "down":
-            ok, new_path, msg = open_explorer_move_dialog(entry)
+            ok, new_path, msg = pick_folder_and_move(entry)
             if ok:
                 stats["moved"] += 1
                 history.append(UndoRecord("moved", idx, entry, current_path=new_path))
