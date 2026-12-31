@@ -15,6 +15,15 @@ set "SHORTCUT_NAME=DerpyMeow's Folder Utilities.lnk"
 
 echo Uninstalling DerpyMeow Folder Utilities...
 
+:: Remove the Desktop shortcut created by Setup.py (the Desktop may be redirected to OneDrive).
+:: Done first, because this file may delete itself along with "%TARGET_DIR%".
+set "DESKTOP_DIR=%USERPROFILE%\Desktop"
+for /f "usebackq delims=" %%D in (`powershell -NoProfile -Command "[Environment]::GetFolderPath('Desktop')"`) do set "DESKTOP_DIR=%%D"
+if exist "%DESKTOP_DIR%\%SHORTCUT_NAME%" (
+    del /f /q "%DESKTOP_DIR%\%SHORTCUT_NAME%" >nul 2>&1
+    echo Removed Desktop shortcut.
+)
+
 if exist "%TARGET_DIR%" (
     rmdir /s /q "%TARGET_DIR%"
     if exist "%TARGET_DIR%" (
@@ -38,12 +47,6 @@ if exist "%BRAND_ROOT%" (
     ) else (
         echo Kept "%BRAND_ROOT%" because other items are still present.
     )
-)
-
-:: Optional cleanup of the Desktop shortcut created by Setup.py
-if exist "%USERPROFILE%\Desktop\%SHORTCUT_NAME%" (
-    del /f /q "%USERPROFILE%\Desktop\%SHORTCUT_NAME%" >nul 2>&1
-    echo Removed Desktop shortcut.
 )
 
 echo Uninstall complete.

@@ -2,6 +2,8 @@
 # Checks for Python 3.10.11+, installs/updates if needed, then downloads, unblocks, and launches the latest .ps1 release.
 
 $ErrorActionPreference = 'Stop'
+$ProgressPreference    = 'SilentlyContinue'
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
 $minVersion  = [version]'3.10.11'
 $installRoot = 'C:\Program Files\DerpyMeow\DerpyMeow-Folder-Utilities'
@@ -10,7 +12,8 @@ $headers     = @{ 'User-Agent' = 'DerpyMeow-Folder-Utilities' }
 $assetName   = 'DerpyMeow-Folder-Utilities.ps1'
 
 function Find-Python {
-    param([version]$MinVersion = $minVersion)
+    # No double quotes inside the Python code: Windows PowerShell 5.1 strips them from native arguments
+    $versionCode = "import sys; print('.'.join(map(str, sys.version_info[:3])))"
 
     $candidates = @()
 
@@ -44,13 +47,13 @@ function Find-Python {
     foreach ($cand in $candidates) {
         try {
             if ($cand.IsLauncher) {
-                $verRaw = & $cand.Exe -3 -c 'import sys; print(".".join(map(str, sys.version_info[:3])))' 2>$null
-                if ($verRaw -and ([version]$verRaw.Trim() -ge $MinVersion)) {
+                $verRaw = & $cand.Exe -3 -c $versionCode 2>$null
+                if ($verRaw -and ([version]$verRaw.Trim() -ge $minVersion)) {
                     return @{ Cmd = $cand.Cmd; Exe = $cand.Exe; PrefixArgs = @('-3'); Version = $verRaw.Trim() }
                 }
             } else {
-                $verRaw = & $cand.Exe -c 'import sys; print(".".join(map(str, sys.version_info[:3])))' 2>$null
-                if ($verRaw -and ([version]$verRaw.Trim() -ge $MinVersion)) {
+                $verRaw = & $cand.Exe -c $versionCode 2>$null
+                if ($verRaw -and ([version]$verRaw.Trim() -ge $minVersion)) {
                     return @{ Cmd = $cand.Cmd; Exe = $cand.Exe; PrefixArgs = @(); Version = $verRaw.Trim() }
                 }
             }
@@ -75,7 +78,7 @@ if (-not $py) {
         $installerPath = Join-Path $env:TEMP 'python-3.12.8-amd64.exe'
         $pythonUrl = 'https://www.python.org/ftp/python/3.12.8/python-3.12.8-amd64.exe'
         Write-Host "Downloading Python installer from python.org..."
-        Invoke-WebRequest -Uri $pythonUrl -OutFile $installerPath
+        Invoke-WebRequest -Uri $pythonUrl -OutFile $installerPath -UseBasicParsing
         Start-Process -FilePath $installerPath -ArgumentList '/passive', 'InstallAllUsers=1', 'PrependPath=1', 'Include_test=0' -Wait
         Remove-Item $installerPath -Force -ErrorAction SilentlyContinue
     }
@@ -104,10 +107,11 @@ if (-not $asset) {
 }
 
 $downloadsDir = Join-Path ([Environment]::GetFolderPath('UserProfile')) 'Downloads'
+if (-not (Test-Path -LiteralPath $downloadsDir)) { $downloadsDir = $env:TEMP }
 $outFile = Join-Path $downloadsDir $assetName
 
 Write-Host "Downloading $assetName to $outFile..."
-Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $outFile -Headers $headers
+Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $outFile -Headers $headers -UseBasicParsing
 Unblock-File -Path $outFile -ErrorAction SilentlyContinue
 
 # Mirror into the install folder if it already exists (or when elevated)
@@ -121,4 +125,4 @@ try {
 
 # 4. Launch the downloaded .ps1 file
 Write-Host "Launching $assetName..." -ForegroundColor Cyan
-Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $outFile) -WorkingDirectory $downloadsDir
+Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$outFile`"") -WorkingDirectory $downloadsDir

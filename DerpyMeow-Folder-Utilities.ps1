@@ -3,7 +3,10 @@
 param()
 
 $ErrorActionPreference = 'Stop'
+$ProgressPreference    = 'SilentlyContinue'
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
+$minVersion    = [version]'3.10.11'
 $InstallRoot   = 'C:\Program Files\DerpyMeow\DerpyMeow-Folder-Utilities'
 $VarsDir       = Join-Path $InstallRoot 'Variables'
 $LocalVerFile  = Join-Path $VarsDir 'AppVersion'
@@ -27,25 +30,56 @@ function Test-IsAdmin {
 }
 
 function Get-PythonCommand {
+    # No double quotes inside the Python code: Windows PowerShell 5.1 strips them from native arguments
+    $versionCode = "import sys; print('.'.join(map(str, sys.version_info[:3])))"
+
+    $candidates = @()
+
     foreach ($cmd in @('py', 'python', 'python3')) {
         $exe = Get-Command $cmd -ErrorAction SilentlyContinue
-        if (-not $exe) { continue }
+        if ($exe -and $exe.Source -and ($exe.Source -notlike '*\Microsoft\WindowsApps\*')) {
+            $candidates += @{ Cmd = $cmd; Exe = $exe.Source; IsLauncher = ($cmd -eq 'py') }
+        }
+    }
+
+    $launcher = Join-Path $env:SystemRoot 'py.exe'
+    if (Test-Path -LiteralPath $launcher) {
+        $candidates += @{ Cmd = 'py'; Exe = $launcher; IsLauncher = $true }
+    }
+
+    $searchRoots = @(
+        (Join-Path $env:ProgramFiles 'Python*'),
+        "${env:ProgramFiles(x86)}\Python*",
+        (Join-Path $env:LOCALAPPDATA 'Programs\Python\Python*')
+    ) | Where-Object { $_ }
+
+    foreach ($pattern in $searchRoots) {
+        foreach ($dir in (Get-ChildItem -Path $pattern -Directory -ErrorAction SilentlyContinue | Sort-Object Name -Descending)) {
+            $pyExe = Join-Path $dir.FullName 'python.exe'
+            if (Test-Path -LiteralPath $pyExe) {
+                $candidates += @{ Cmd = 'python'; Exe = $pyExe; IsLauncher = $false }
+            }
+        }
+    }
+
+    foreach ($cand in $candidates) {
         try {
-            if ($cmd -eq 'py') {
-                $ver = (& $exe.Source -3 -c 'import sys; print(".".join(map(str, sys.version_info[:3])))' 2>$null).Trim()
-                if ($ver -and [version]$ver -ge [version]'3.10.11') {
-                    return @{ Exe = $exe.Source; PrefixArgs = @('-3'); Version = $ver }
+            if ($cand.IsLauncher) {
+                $verRaw = & $cand.Exe -3 -c $versionCode 2>$null
+                if ($verRaw -and ([version]$verRaw.Trim() -ge $minVersion)) {
+                    return @{ Cmd = $cand.Cmd; Exe = $cand.Exe; PrefixArgs = @('-3'); Version = $verRaw.Trim() }
                 }
             } else {
-                $ver = (& $exe.Source -c 'import sys; print(".".join(map(str, sys.version_info[:3])))' 2>$null).Trim()
-                if ($ver -and [version]$ver -ge [version]'3.10.11') {
-                    return @{ Exe = $exe.Source; PrefixArgs = @(); Version = $ver }
+                $verRaw = & $cand.Exe -c $versionCode 2>$null
+                if ($verRaw -and ([version]$verRaw.Trim() -ge $minVersion)) {
+                    return @{ Cmd = $cand.Cmd; Exe = $cand.Exe; PrefixArgs = @(); Version = $verRaw.Trim() }
                 }
             }
         } catch {
-            # Skip invalid stubs / Store redirects
+            # Ignore invalid stubs or broken installs
         }
     }
+
     return $null
 }
 
@@ -72,7 +106,7 @@ if (-not (Test-IsAdmin)) {
         $psArgs = @(
             '-NoProfile',
             '-ExecutionPolicy', 'Bypass',
-            '-File', $scriptPath
+            '-File', "`"$scriptPath`""
         )
         Start-Process -FilePath 'powershell.exe' -ArgumentList $psArgs -Verb RunAs -ErrorAction Stop | Out-Null
     } catch {
@@ -90,7 +124,7 @@ try {
 
     $py = Get-PythonCommand
     if (-not $py) {
-        throw 'Python 3.10.11+ was not found in PATH. Re-run install.ps1 first.'
+        throw 'Python 3.10.11+ was not found. Re-run install.ps1 first.'
     }
 
     # 2. Check version & download release.zip if needed
@@ -110,7 +144,8 @@ try {
 
         if ($remoteVer) {
             try {
-                if ([version]$localVer -lt [version]$remoteVer) { $needUpdate = $true }
+                # ".0" lets plain numbers such as "5" parse as versions
+                if ([version]"$localVer.0" -lt [version]"$remoteVer.0") { $needUpdate = $true }
             } catch {
                 if ($localVer -ne $remoteVer) { $needUpdate = $true }
             }
@@ -129,7 +164,7 @@ try {
             throw 'release.zip asset not found on latest GitHub release.'
         }
 
-        Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $ZipPath -Headers $headers
+        Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $ZipPath -Headers $headers -UseBasicParsing
         New-Item -ItemType Directory -Path $ExtractDir -Force | Out-Null
         Expand-Archive -LiteralPath $ZipPath -DestinationPath $ExtractDir -Force
 
@@ -137,7 +172,9 @@ try {
         $topFiles = @(Get-ChildItem -LiteralPath $ExtractDir -File)
         $srcDir = if ($topDirs.Count -eq 1 -and $topFiles.Count -eq 0) { $topDirs[0].FullName } else { $ExtractDir }
 
-        $robocopyArgs = @($srcDir, $InstallRoot, '/E', '/XO', '/R:2', '/W:1', '/NFL', '/NDL', '/NJH', '/NJS')
+        # /XF keeps the user's saved settings when updating
+        $robocopyArgs = @($srcDir, $InstallRoot, '/E', '/R:2', '/W:1', '/NFL', '/NDL', '/NJH', '/NJS',
+            '/XF', 'CurrentDownloadFolderPath', 'OldDownloadFolderPath', 'MinimumDays', 'IsSetup')
         & robocopy.exe @robocopyArgs | Out-Null
         $rc = $LASTEXITCODE
         if ($rc -ge 8) {

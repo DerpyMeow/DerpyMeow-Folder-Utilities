@@ -1,6 +1,7 @@
 # DerpyMeow Folder Utilities - Setup Script
 # ----
 # import
+import ctypes
 import os
 import subprocess
 import sys
@@ -48,7 +49,12 @@ def get_current_user_downloads() -> Path | None:
 
 
 def get_desktop_dir() -> Path:
-    """Locate the user's Desktop folder."""
+    """Locate the user's Desktop folder, including one redirected to OneDrive."""
+    buffer = ctypes.create_unicode_buffer(260)
+    # 0x10 = CSIDL_DESKTOPDIRECTORY
+    if ctypes.windll.shell32.SHGetFolderPathW(None, 0x10, None, 0, buffer) == 0:
+        return Path(buffer.value)
+
     userprofile = os.environ.get("USERPROFILE")
     if userprofile:
         candidate = Path(userprofile) / "Desktop"
@@ -173,7 +179,7 @@ def main() -> None:
     print("Saved IsSetup -> true\n")
 
     launcher_path = base_dir / LAUNCHER_NAME
-    fallback_ps1 = Path(get_desktop_dir().parent / "Downloads" / LAUNCHER_NAME)
+    fallback_ps1 = Path.home() / "Downloads" / LAUNCHER_NAME
     target_ps1 = launcher_path if launcher_path.is_file() else fallback_ps1
 
     icon_path = base_dir / ICON_NAME
@@ -226,6 +232,8 @@ def main() -> None:
                 str(target_ps1),
             ],
             cwd=str(target_ps1.parent),
+            # Own window, so the menu and this script don't compete for key presses
+            creationflags=subprocess.CREATE_NEW_CONSOLE,
         )
 
 
